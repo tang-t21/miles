@@ -50,6 +50,34 @@ from miles_plugins.models.deepseek_v4.ops.rope import apply_rotary_emb, wrapped_
 from miles_plugins.models.deepseek_v4.ops.v4_indexer import V4Indexer
 
 
+def _sparse_attn_torch(q, kv, attn_sink, topk_idxs, sm_scale=None):
+    if sm_scale is None:
+        sm_scale = q.size(-1) ** -0.5
+
+    batch, seqlen, n_heads, head_dim = q.shape
+    chunk_size = int(os.environ.get("MEGATRON_SPARSE_ATTN_TORCH_CHUNK", "64"))
+    outputs = []
+    kv_float = kv.float()
+    attn_sink = attn_sink.float().view(1, 1, n_heads, 1)
+
+    for start in range(0, seqlen, chunk_size):
+        end = min(start + chunk_size, seqlen)
+        q_chunk = q[:, start:end].float()
+        idx = topk_idxs[:, start:end].long()
+        valid = idx >= 0
+        safe_idx = idx.clamp_min(0)
+        gathered = kv_float[:, None, :, :].expand(batch, end - start, kv.size(1), head_dim).gather(
+            2, safe_idx.unsqueeze(-1).expand(-1, -1, -1, head_dim)
+        )
+        scores = torch.einsum("bchd,bctd->bcht", q_chunk, gathered) * sm_scale
+        scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
+        scores = torch.cat([scores, attn_sink.expand(batch, end - start, -1, -1)], dim=-1)
+        probs = torch.softmax(scores, dim=-1, dtype=torch.float32)[..., :-1]
+        outputs.append(torch.einsum("bcht,bctd->bchd", probs, gathered).to(dtype=q.dtype))
+
+    return torch.cat(outputs, dim=1)
+
+
 class DeepSeekV4Attention(MegatronModule):
     def __init__(
         self,
@@ -306,7 +334,10 @@ class DeepSeekV4Attention(MegatronModule):
 
         kv = copy_to_tensor_model_parallel_region(kv, group=self.tp_group, all_reduce_grad_fp32=True)
 
-        o = sparse_attn_tilelang(q, kv, self.attn_sink, topk_idxs, self.softmax_scale)
+        if os.environ.get("MEGATRON_SPARSE_ATTN_IMPL") == "sparse":
+            o = _sparse_attn_torch(q, kv, self.attn_sink, topk_idxs, self.softmax_scale)
+        else:
+            o = sparse_attn_tilelang(q, kv, self.attn_sink, topk_idxs, self.softmax_scale)
 
         apply_rotary_emb(o[..., -rd:], freqs_cis, inverse=True)
 
